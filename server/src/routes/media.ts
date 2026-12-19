@@ -12,7 +12,14 @@ import { recordPlay } from "../services/playHistory.js";
 import { resolveYouTubePlayback } from "../services/youtubePlayback.js";
 import { diagnosePot, getGvsToken, providerClientFor } from "../services/poTokenProvider.js";
 import { isInvidiousHost } from "../services/invidiousFallback.js";
-import { cachedAudioPath, LOCAL_AUDIO_PREFIX, touchCachedAudio } from "../services/ytdlpFallback.js";
+import { isPipedHost } from "../services/pipedFallback.js";
+import {
+  cachedAudioPath,
+  LOCAL_AUDIO_PREFIX,
+  LOCAL_PROXY_PREFIX,
+  spawnYtDlpAudioProxy,
+  touchCachedAudio,
+} from "../services/ytdlpFallback.js";
 import { logger } from "../logger.js";
 
 /**
@@ -114,9 +121,9 @@ function parseStreamUrl(raw: unknown): URL | null {
   try {
     const url = new URL(raw);
     if (url.protocol !== "https:") return null;
-    // Mirror URLs from a configured Invidious instance are streamed through this
-    // relay too, so the client keeps one playback path.
-    if (isInvidiousHost(url.hostname)) return url;
+    // Mirror URLs from a configured Invidious or Piped instance are streamed
+    // through this relay too, so the client keeps one playback path.
+    if (isInvidiousHost(url.hostname) || isPipedHost(url.hostname)) return url;
     if (!isGooglevideoHost(url.hostname)) return null;
     if (url.pathname !== "/videoplayback") return null;
     return url;
@@ -172,6 +179,43 @@ function parseLocalAudioVideoId(raw: unknown): string | null {
   if (typeof raw !== "string" || !raw.startsWith(LOCAL_AUDIO_PREFIX)) return null;
   const videoId = raw.slice(LOCAL_AUDIO_PREFIX.length);
   return /^[A-Za-z0-9_-]{11}$/.test(videoId) ? videoId : null;
+}
+
+function parseProxyVideoId(raw: unknown): string | null {
+  if (typeof raw !== "string" || !raw.startsWith(LOCAL_PROXY_PREFIX)) return null;
+  const videoId = raw.slice(LOCAL_PROXY_PREFIX.length);
+  return /^[A-Za-z0-9_-]{11}$/.test(videoId) ? videoId : null;
+}
+
+/**
+ * Musike-style local proxy: pipes yt-dlp stdout straight to the response.
+ * No audio is written to disk and seeking is not supported (starts at byte 0).
+ */
+async function serveYtDlpProxy(req: Request, res: Response, videoId: string): Promise<void> {
+  const audio = spawnYtDlpAudioProxy(videoId);
+  const first = await audio.first;
+  if (!first) {
+    res.status(502).json({ error: "Audio source is unavailable." });
+    return;
+  }
+  res.status(200);
+  res.setHeader("content-type", first.mimeType);
+  res.setHeader("accept-ranges", "none");
+  res.setHeader("cache-control", "no-store");
+  res.setHeader("access-control-allow-origin", "*");
+  res.setHeader("x-content-type-options", "nosniff");
+  const abort = () => audio.close();
+  req.on("close", abort);
+  try {
+    res.write(first.chunk);
+    await pipeline(audio.stdout, res);
+  } catch (error) {
+    logger.debug("media.stream yt-dlp proxy ended early", { videoId, error });
+    res.end();
+  } finally {
+    req.off("close", abort);
+    audio.close();
+  }
 }
 
 /** Serves a yt-dlp cached audio file with Range support. */
@@ -292,6 +336,12 @@ export function createMediaRoutes(db: Db, config: ServerConfig): Router {
       await serveCachedAudio(req, res, localVideoId);
       return;
     }
+    const proxyVideoId = parseProxyVideoId(req.query.url);
+    if (proxyVideoId) {
+      recordStreamPlay(req, db, new URL(`https://odk-local.invalid/?id=${proxyVideoId}`));
+      await serveYtDlpProxy(req, res, proxyVideoId);
+      return;
+    }
     const url = parseStreamUrl(req.query.url);
     if (!url) {
       res.status(400).json({ error: "Invalid media URL." });
@@ -346,8 +396,9 @@ export function createMediaRoutes(db: Db, config: ServerConfig): Router {
       // Mirror hosts are not part of the YouTube allowlist, so they are fetched
       // directly; the URL is still confined to the configured instance hosts by
       // parseStreamUrl. Everything else keeps the allowlisted hop.
+      const isMirror = isInvidiousHost(url.hostname) || isPipedHost(url.hostname);
       const fetchUpstream = (init: RequestInit) =>
-        isInvidiousHost(url.hostname)
+        isMirror
           ? fetch(url, init)
           : fetchAllowlisted(url, init, { isAllowed: isMediaHopAllowed });
       upstream = await fetchUpstream({
@@ -357,18 +408,14 @@ export function createMediaRoutes(db: Db, config: ServerConfig): Router {
       if (upstream.status === 403) {
         // Retry once with YouTube origin headers; some googlevideo CDN nodes
         // reject bare server-side fetches without them.
-        upstream = await fetchAllowlisted(
-          url,
-          {
-            headers: {
-              ...upstreamHeaders,
-              origin: "https://music.youtube.com",
-              referer: "https://music.youtube.com/",
-            },
-            signal: AbortSignal.timeout(60_000),
+        upstream = await fetchUpstream({
+          headers: {
+            ...upstreamHeaders,
+            origin: "https://music.youtube.com",
+            referer: "https://music.youtube.com/",
           },
-          { isAllowed: isMediaHopAllowed },
-        );
+          signal: AbortSignal.timeout(60_000),
+        });
       }
     } catch (error) {
       logger.warn("media.stream fetch failed", { error });

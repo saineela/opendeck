@@ -5,7 +5,9 @@ import { buildYouTubeCookieHeaders, loadYouTubeCookies } from "./youtubeCookies.
 import { logger } from "../logger.js";
 import { attachPot, getGvsToken, providerClientFor } from "./poTokenProvider.js";
 import { resolveViaInvidious } from "./invidiousFallback.js";
-import { downloadAudioForLocalPlayback, localAudioUrl } from "./ytdlpFallback.js";
+import { resolveViaPiped } from "./pipedFallback.js";
+import { downloadAudioViaHls } from "./hlsFallback.js";
+import { downloadAudioForLocalPlayback, localAudioUrl, localProxyUrl } from "./ytdlpFallback.js";
 
 /**
  * Playback URL resolution for YouTube Music.
@@ -25,7 +27,12 @@ import { downloadAudioForLocalPlayback, localAudioUrl } from "./ytdlpFallback.js
  *
  *   1. cookies    WEB_REMIX (and WEB) signed with SAPISIDHASH
  *   2. tv         TVHTML5 with the linked account's OAuth Bearer
- *   3. anonymous  ANDROID_VR / IOS, which serve plain URLs for public videos
+ *   3. anonymous  VISIONOS / ANDROID_VR / IOS, which serve plain URLs for public videos
+ *
+ * When googlevideo caps a direct URL (the tail answers 403), the resolver
+ * tries every other way to get the whole track: Invidious mirror, Piped
+ * mirror, HLS audio (visionOS manifest, remuxed to m4a), yt-dlp download to
+ * the LRU cache, then a diskless yt-dlp stdout proxy.
  *
  * Every attempt is recorded so the UI can explain *which* credential is
  * missing instead of a generic "playback failed".
@@ -38,6 +45,8 @@ const DESKTOP_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 const IOS_UA =
   "com.google.ios.youtube/20.11.6 (iPhone10,4; U; CPU iOS 16_7_10 like Mac OS X)";
+const VISION_UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 const VR_UA =
   "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12; en_US; Quest 3 Build/SQ3A.220605.009.A1) gzip";
 const TV_UA = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
@@ -80,7 +89,11 @@ interface PlayerFormat {
 
 interface PlayerResponse {
   playabilityStatus?: { status?: string; reason?: string };
-  streamingData?: { adaptiveFormats?: PlayerFormat[]; formats?: PlayerFormat[] };
+  streamingData?: {
+    adaptiveFormats?: PlayerFormat[];
+    formats?: PlayerFormat[];
+    hlsManifestUrl?: string;
+  };
   responseContext?: { visitorData?: string };
 }
 
@@ -212,6 +225,20 @@ function clientsFor(credential: PlaybackCredential, bootstrap: Bootstrap): Clien
     host: "https://www.youtube.com",
     context: { clientScreen: "EMBED" },
   };
+  const visionos: ClientSpec = {
+    credential,
+    client: "VISIONOS",
+    headerName: "101",
+    version: "1.02",
+    userAgent: VISION_UA,
+    host: "https://www.youtube.com",
+    context: {
+      deviceMake: "Apple",
+      deviceModel: "RealityDevice17,1",
+      osName: "visionOS",
+      osVersion: "26.5.23O471",
+    },
+  };
   const androidVr: ClientSpec = {
     credential,
     client: "ANDROID_VR",
@@ -244,7 +271,14 @@ function clientsFor(credential: PlaybackCredential, bootstrap: Bootstrap): Clien
 
   if (credential === "cookies") return [remix, web];
   if (credential === "tv") return [tv];
-  return [androidVr, ios];
+  return [visionos, androidVr, ios];
+}
+
+/** Mirrors that proxy the whole file from their own egress. */
+async function resolveViaMirror(
+  videoId: string,
+): Promise<{ url: string; mimeType: string } | null> {
+  return (await resolveViaInvidious(videoId)) ?? (await resolveViaPiped(videoId));
 }
 
 interface RequestCredentials {
@@ -455,6 +489,7 @@ export async function resolveYouTubePlayback(
   // Probing is best-effort and time-boxed: a slow or dead CDN must not keep
   // the player waiting on a resolve it is about to abandon anyway.
   const probeDeadline = Date.now() + (options.probeBudgetMs ?? PROBE_BUDGET_MS);
+  let lastHlsManifestUrl: string | null = null;
 
   const credentialsToTry: PlaybackCredential[] = [];
   if (cookieHeader) credentialsToTry.push("cookies");
@@ -486,6 +521,9 @@ export async function resolveYouTubePlayback(
 
       const attempt = describeAttempt(spec, payload);
       attempts.push(attempt);
+      if (payload.streamingData?.hlsManifestUrl) {
+        lastHlsManifestUrl = payload.streamingData.hlsManifestUrl;
+      }
       const selected = selectAudioFormat(
         [...(payload.streamingData?.adaptiveFormats ?? []), ...(payload.streamingData?.formats ?? [])],
         quality,
@@ -587,12 +625,21 @@ export async function resolveYouTubePlayback(
         // A signature that answers 403 at its own tail is capped: the track
         // would stop a minute in. Prefer a mirror that proxies the whole file.
         if (!(await servesThrough(securedUrl))) {
-          const mirror = await resolveViaInvidious(videoId);
+          const mirror = await resolveViaMirror(videoId);
           if (mirror) {
             logger.info("youtube.playback via mirror", { userId, videoId, base: mirror.url.slice(0, 40) });
             return {
               ok: true,
               playback: { url: mirror.url, mimeType: mirror.mimeType, itag: null, via: credential },
+            };
+          }
+          const hlsManifestUrl = payload.streamingData?.hlsManifestUrl;
+          const hls = hlsManifestUrl ? await downloadAudioViaHls(videoId, hlsManifestUrl) : null;
+          if (hls) {
+            logger.info("youtube.playback via hls", { userId, videoId });
+            return {
+              ok: true,
+              playback: { url: localAudioUrl(videoId), mimeType: "audio/mp4", itag: null, via: credential },
             };
           }
           const downloaded = await downloadAudioForLocalPlayback(videoId);
@@ -603,6 +650,11 @@ export async function resolveYouTubePlayback(
               playback: { url: localAudioUrl(videoId), mimeType: "audio/mp4", itag: null, via: credential },
             };
           }
+          logger.info("youtube.playback via yt-dlp proxy", { userId, videoId });
+          return {
+            ok: true,
+            playback: { url: localProxyUrl(videoId), mimeType: "audio/mp4", itag: null, via: credential },
+          };
         }
         logger.info("youtube.playback resolved", {
           userId,
@@ -670,13 +722,32 @@ export async function resolveYouTubePlayback(
     attempts,
   });
 
-  // Nothing in the ladder produced a playable signature: a mirror may still.
-  const mirror = await resolveViaInvidious(videoId);
+  // Nothing in the ladder produced a playable signature: a mirror, HLS, or
+  // yt-dlp may still get the whole track.
+  const mirror = await resolveViaMirror(videoId);
   if (mirror) {
     logger.info("youtube.playback via mirror after ladder", { userId, videoId });
     return {
       ok: true,
       playback: { url: mirror.url, mimeType: mirror.mimeType, itag: null, via: "anonymous" },
+    };
+  }
+  if (lastHlsManifestUrl) {
+    const hls = await downloadAudioViaHls(videoId, lastHlsManifestUrl, 60_000);
+    if (hls) {
+      logger.info("youtube.playback via hls after ladder", { userId, videoId });
+      return {
+        ok: true,
+        playback: { url: localAudioUrl(videoId), mimeType: "audio/mp4", itag: null, via: "anonymous" },
+      };
+    }
+  }
+  const downloaded = await downloadAudioForLocalPlayback(videoId, 60_000);
+  if (downloaded) {
+    logger.info("youtube.playback via yt-dlp cache after ladder", { userId, videoId });
+    return {
+      ok: true,
+      playback: { url: localAudioUrl(videoId), mimeType: "audio/mp4", itag: null, via: "anonymous" },
     };
   }
 

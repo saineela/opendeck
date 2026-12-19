@@ -12,7 +12,11 @@ import { logger } from "../logger.js";
  * is time-boxed and the caller continues normally when none answers.
  */
 
-const DEFAULT_INSTANCES = ["https://inv.nadeko.net", "https://invidious.nerdvpn.de"];
+const DEFAULT_INSTANCES = [
+  "https://yt.chocolatemoo53.com",
+  "https://inv.nadeko.net",
+  "https://invidious.nerdvpn.de",
+];
 const REQUEST_TIMEOUT_MS = 4_000;
 
 export function invidiousInstances(): string[] {

@@ -7,6 +7,16 @@ import { saveYouTubeCookies } from "./youtubeCookies.js";
 import { resolveYouTubePlayback } from "./youtubePlayback.js";
 import type { YouTubeTokens } from "./youtubeOAuth.js";
 
+vi.mock("./ytdlpFallback.js", () => ({
+  downloadAudioForLocalPlayback: vi.fn(async () => null),
+  localAudioUrl: (videoId: string) => `odk-local://audio/${videoId}`,
+  localProxyUrl: (videoId: string) => `odk-ytdlp://audio/${videoId}`,
+  audioCacheDir: () => "/tmp/opendeck-test/audio-cache",
+  audioCacheMaxBytes: () => 1024,
+  cachedAudioPath: (videoId: string) => `/tmp/opendeck-test/audio-cache/${videoId}.m4a`,
+  pruneAudioCache: vi.fn(async () => 0),
+}));
+
 function makeConfig(overrides: Partial<ServerConfig> = {}): ServerConfig {
   return {
     nodeEnv: "test",
@@ -129,6 +139,24 @@ describe("resolveYouTubePlayback", () => {
     const saved = saveYouTubeCookies(db, config, userId, SESSION_COOKIE);
     expect(saved.ok).toBe(true);
   }
+
+  it("asks the visionOS client first when signed out and sends the visitor data", async () => {
+    const userId = createUser();
+    const calls = stubPlayer((request) => {
+      if (request.url.startsWith("https://music.youtube.com/") && !request.url.includes("/youtubei/")) {
+        return new Response('<script>"VISITOR_DATA":"visitor-123"</script>', { status: 200 });
+      }
+      return new Response(JSON.stringify(playerResponse()), { status: 200 });
+    });
+
+    const result = await resolveYouTubePlayback(db, config, userId, VIDEO_ID);
+    expect(result.ok).toBe(true);
+    const first = playerCalls(calls)[0];
+    expect(first.headers["x-youtube-client-name"]).toBe("101");
+    expect(JSON.parse(first.body)).toMatchObject({
+      context: { client: { clientName: "VISIONOS", visitorData: "visitor-123" } },
+    });
+  });
 
   it("resolves anonymously when no credential is linked", async () => {
     const userId = createUser();

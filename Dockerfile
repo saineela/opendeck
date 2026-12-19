@@ -55,7 +55,7 @@ ENV NODE_ENV=production \
 # provider's canvas build links against (the build stage installs the -dev
 # packages, which are not shipped here).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      wget libcairo2 libpango-1.0-0 libpangocairo-1.0-0 libjpeg62-turbo \
+      wget ffmpeg libcairo2 libpango-1.0-0 libpangocairo-1.0-0 libjpeg62-turbo \
       libgif7 librsvg2-2 libfontconfig1 python3 python3-pip \
  && rm -rf /var/lib/apt/lists/*
 # yt-dlp pulls the whole file for capped tracks after the ladder fails; the

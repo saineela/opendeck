@@ -21,6 +21,8 @@ import { logger } from "../logger.js";
 const CACHE_DIR = path.join(process.env.DATA_DIR?.trim() || "/data", "audio-cache");
 const POT_BASE_URL = process.env.POT_PROVIDER_URL?.trim() || "http://127.0.0.1:4416";
 export const LOCAL_AUDIO_PREFIX = "odk-local://audio/";
+/** Streams straight from yt-dlp stdout when the file cannot be cached. */
+export const LOCAL_PROXY_PREFIX = "odk-ytdlp://audio/";
 const DEFAULT_CACHE_MAX_BYTES = 2 * 1024 * 1024 * 1024;
 
 const inFlight = new Map<string, Promise<string | null>>();
@@ -33,8 +35,16 @@ export function audioCacheMaxBytes(): number {
     : DEFAULT_CACHE_MAX_BYTES;
 }
 
+export function audioCacheDir(): string {
+  return CACHE_DIR;
+}
+
 export function localAudioUrl(videoId: string): string {
   return `${LOCAL_AUDIO_PREFIX}${videoId}`;
+}
+
+export function localProxyUrl(videoId: string): string {
+  return `${LOCAL_PROXY_PREFIX}${videoId}`;
 }
 
 export function cachedAudioPath(videoId: string): string {
@@ -131,25 +141,52 @@ export function pruneAudioCache(
   return run;
 }
 
-function runYtDlp(videoId: string, outPath: string, timeoutMs: number): Promise<boolean> {
+/**
+ * Client ladders yt-dlp tries in order. The 2026.11 release already picks
+ * visionOS first, but a fixed list keeps older builds and a refused client
+ * from ending the download. `youtubepot-bgutilhttp` supplies GVS tokens.
+ */
+const CLIENT_LADDERS: Array<{ name: string; extractorArgs: string[] }> = [
+  { name: "default", extractorArgs: [] },
+  { name: "visionos", extractorArgs: ["youtube:player_client=visionos,android_vr,tv,web_embedded"] },
+  { name: "web_safari", extractorArgs: ["youtube:player_client=web_safari,visionos,android_vr,ios"] },
+  { name: "android_vr", extractorArgs: ["youtube:player_client=android_vr,tv,web_safari"] },
+];
+
+export function ytDlpArgs(
+  videoId: string,
+  outPath: string,
+  extraExtractorArgs: string[] = [],
+): string[] {
+  const args = [
+    "-f",
+    "140/bestaudio[ext=m4a]/bestaudio",
+    "--no-playlist",
+    "--no-warnings",
+    "--no-progress",
+    "--no-part",
+    "--force-overwrites",
+    "-o",
+    outPath,
+  ];
+  for (const extra of [...extraExtractorArgs, `youtubepot-bgutilhttp:base_url=${POT_BASE_URL}`]) {
+    args.push("--extractor-args", extra);
+  }
+  args.push(`https://music.youtube.com/watch?v=${videoId}`);
+  return args;
+}
+
+function runYtDlp(
+  videoId: string,
+  outPath: string,
+  timeoutMs: number,
+  extraExtractorArgs: string[] = [],
+  ladder = "default",
+): Promise<boolean> {
   return new Promise((resolve) => {
-    const child = spawn(
-      "yt-dlp",
-      [
-        "-f",
-        "140/bestaudio[ext=m4a]/bestaudio",
-        "--no-playlist",
-        "--no-warnings",
-        "--no-progress",
-        "--no-part",
-        "-o",
-        outPath,
-        "--extractor-args",
-        `youtubepot-bgutilhttp:base_url=${POT_BASE_URL}`,
-        `https://music.youtube.com/watch?v=${videoId}`,
-      ],
-      { stdio: ["ignore", "ignore", "pipe"] },
-    );
+    const child = spawn("yt-dlp", ytDlpArgs(videoId, outPath, extraExtractorArgs), {
+      stdio: ["ignore", "ignore", "pipe"],
+    });
     let stderr = "";
     child.stderr?.on("data", (chunk: Buffer) => {
       stderr = (stderr + chunk.toString()).slice(-2000);
@@ -165,11 +202,77 @@ function runYtDlp(videoId: string, outPath: string, timeoutMs: number): Promise<
     child.on("close", (code) => {
       clearTimeout(timer);
       if (code !== 0) {
-        logger.warn("media.ytdlp exit", { videoId, code, stderr: stderr.slice(-500) });
+        logger.warn("media.ytdlp exit", { videoId, ladder, code, stderr: stderr.slice(-500) });
       }
       resolve(code === 0);
     });
   });
+}
+
+export interface YtDlpAudioProxy {
+  /** Resolves when the first audio bytes arrive, or null if yt-dlp failed. */
+  first: Promise<{ chunk: Buffer; mimeType: string } | null>;
+  stdout: NodeJS.ReadableStream;
+  close: () => void;
+}
+
+function sniffAudioMime(chunk: Buffer): string {
+  if (chunk.length >= 4) {
+    if (chunk[0] === 0x1a && chunk[1] === 0x45 && chunk[2] === 0xdf && chunk[3] === 0xa3) {
+      return "audio/webm";
+    }
+    if (chunk.subarray(4, 8).toString("latin1") === "ftyp") return "audio/mp4";
+  }
+  return "audio/mp4";
+}
+
+/**
+ * Musike-style local proxy: runs yt-dlp with `-o -` and pipes its stdout to the
+ * relay without writing audio to disk. Used when the cache cannot be written.
+ * It starts at byte 0 and does not support seeking.
+ */
+export function spawnYtDlpAudioProxy(videoId: string): YtDlpAudioProxy {
+  const child = spawn("yt-dlp", ytDlpArgs(videoId, "-"), {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stderr = "";
+  child.stderr.on("data", (chunk: Buffer) => {
+    stderr = (stderr + chunk.toString()).slice(-2000);
+  });
+  const first = new Promise<{ chunk: Buffer; mimeType: string } | null>((resolve) => {
+    let settled = false;
+    const finish = (value: { chunk: Buffer; mimeType: string } | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      finish(null);
+    }, 25_000);
+    child.stdout.once("data", (chunk: Buffer) => {
+      child.stdout.pause();
+      finish({ chunk, mimeType: sniffAudioMime(chunk) });
+    });
+    child.on("error", (error) => {
+      logger.warn("media.ytdlp proxy spawn failed", { videoId, error: error.message });
+      finish(null);
+    });
+    child.once("close", (code) => {
+      if (code !== 0) {
+        logger.warn("media.ytdlp proxy exit", { videoId, code, stderr: stderr.slice(-500) });
+      }
+      finish(null);
+    });
+  });
+  return {
+    first,
+    stdout: child.stdout,
+    close: () => {
+      if (child.exitCode === null) child.kill("SIGKILL");
+    },
+  };
 }
 
 export async function downloadAudioForLocalPlayback(
@@ -190,8 +293,17 @@ export async function downloadAudioForLocalPlayback(
   const job = (async () => {
     try {
       await mkdir(CACHE_DIR, { recursive: true });
-      const temp = path.join(CACHE_DIR, `${videoId}.${process.pid}.${Date.now()}.part`);
-      const ok = await runYtDlp(videoId, temp, timeoutMs);
+      // Do not end the name in `.part`: yt-dlp treats that as its own partial
+      // file suffix and strips it, so the finished file lands without it.
+      const temp = path.join(CACHE_DIR, `${videoId}.${process.pid}.${Date.now()}.tmp`);
+      const deadline = Date.now() + timeoutMs;
+      let ok = false;
+      for (const ladder of CLIENT_LADDERS) {
+        const remaining = deadline - Date.now();
+        if (remaining < 5_000) break;
+        ok = await runYtDlp(videoId, temp, remaining, ladder.extractorArgs, ladder.name);
+        if (ok) break;
+      }
       if (!ok) {
         await rm(temp, { force: true });
         return null;
