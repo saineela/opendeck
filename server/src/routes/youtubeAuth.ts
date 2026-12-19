@@ -214,9 +214,10 @@ export function createYoutubeAuthRoutes(db: Db, config: ServerConfig): Router {
       schedulePoll(db, config, userId, pending);
       res.json(buildStatus(db, userId));
     } catch (error) {
-      logger.error("youtube.link start failed", { userId, error });
+      const detail = error instanceof Error ? error.message : String(error);
+      logger.error("youtube.link start failed", { userId, error: detail });
       res.status(502).json({
-        error: "Unable to start YouTube sign-in. Please try again later.",
+        error: `Unable to start YouTube sign-in. Please try again later. (${detail})`,
       });
     }
   });

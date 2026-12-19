@@ -75,42 +75,64 @@ async function fetchJson<T>(
  * Retrieve the YouTube TV OAuth client identity exactly the way youtubei.js
  * does: load the TV shell, find the base script, then extract client id/secret.
  */
+async function loadYouTubeClientIdentityOnce(): Promise<YouTubeClientIdentity> {
+  const shellResponse = await fetch(YTTV_URL, {
+    headers: {
+      "user-agent": TV_USER_AGENT,
+      referer: `${YT_BASE}/tv`,
+      "accept-language": "en-US",
+    },
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!shellResponse.ok) {
+    throw new Error(`YouTube TV shell request failed with HTTP ${shellResponse.status}.`);
+  }
+  const shellHtml = await shellResponse.text();
+  const scriptMatch = TV_SCRIPT_REGEX.exec(shellHtml);
+  if (!scriptMatch) {
+    throw new Error("Could not locate the YouTube TV base script.");
+  }
+  const scriptUrl = new URL(scriptMatch[1], `${YT_BASE}/`).toString();
+  const scriptResponse = await fetch(scriptUrl, {
+    headers: { "user-agent": TV_USER_AGENT },
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!scriptResponse.ok) {
+    throw new Error(`YouTube TV script request failed with HTTP ${scriptResponse.status}.`);
+  }
+  const scriptText = await scriptResponse.text();
+  const identityMatch = CLIENT_IDENTITY_REGEX.exec(scriptText);
+  if (!identityMatch?.groups?.client_id || !identityMatch.groups.client_secret) {
+    throw new Error("Could not extract the YouTube OAuth client identity.");
+  }
+  return {
+    client_id: identityMatch.groups.client_id,
+    client_secret: identityMatch.groups.client_secret,
+  };
+}
+
 export async function getYouTubeClientIdentity(): Promise<YouTubeClientIdentity> {
   if (!clientIdentityPromise) {
     clientIdentityPromise = (async () => {
-      const shellResponse = await fetch(YTTV_URL, {
-        headers: {
-          "user-agent": TV_USER_AGENT,
-          referer: `${YT_BASE}/tv`,
-          "accept-language": "en-US",
-        },
-        signal: AbortSignal.timeout(15_000),
-      });
-      if (!shellResponse.ok) {
-        throw new Error(`YouTube TV shell request failed with HTTP ${shellResponse.status}.`);
+      // The TV shell is behind a bot check that sometimes answers a transient
+      // error (429/5xx or a challenge page) to a server IP. One failed attempt
+      // should not fail the whole sign-in, so try a few times before giving up.
+      let lastError: unknown;
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        try {
+          const identity = await loadYouTubeClientIdentityOnce();
+          if (attempt > 1) {
+            logger.info("youtube.oauth identity recovered", { attempt });
+          }
+          return identity;
+        } catch (error) {
+          lastError = error;
+          if (attempt < 3) {
+            await new Promise((resolve) => setTimeout(resolve, attempt * 750));
+          }
+        }
       }
-      const shellHtml = await shellResponse.text();
-      const scriptMatch = TV_SCRIPT_REGEX.exec(shellHtml);
-      if (!scriptMatch) {
-        throw new Error("Could not locate the YouTube TV base script.");
-      }
-      const scriptUrl = new URL(scriptMatch[1], `${YT_BASE}/`).toString();
-      const scriptResponse = await fetch(scriptUrl, {
-        headers: { "user-agent": TV_USER_AGENT },
-        signal: AbortSignal.timeout(15_000),
-      });
-      if (!scriptResponse.ok) {
-        throw new Error(`YouTube TV script request failed with HTTP ${scriptResponse.status}.`);
-      }
-      const scriptText = await scriptResponse.text();
-      const identityMatch = CLIENT_IDENTITY_REGEX.exec(scriptText);
-      if (!identityMatch?.groups?.client_id || !identityMatch.groups.client_secret) {
-        throw new Error("Could not extract the YouTube OAuth client identity.");
-      }
-      return {
-        client_id: identityMatch.groups.client_id,
-        client_secret: identityMatch.groups.client_secret,
-      };
+      throw lastError instanceof Error ? lastError : new Error(String(lastError));
     })().catch((error) => {
       clientIdentityPromise = null;
       throw error;
