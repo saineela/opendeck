@@ -12,7 +12,7 @@ import { recordPlay } from "../services/playHistory.js";
 import { resolveYouTubePlayback } from "../services/youtubePlayback.js";
 import { diagnosePot, getGvsToken, providerClientFor } from "../services/poTokenProvider.js";
 import { isInvidiousHost } from "../services/invidiousFallback.js";
-import { cachedAudioPath, LOCAL_AUDIO_PREFIX } from "../services/ytdlpFallback.js";
+import { cachedAudioPath, LOCAL_AUDIO_PREFIX, touchCachedAudio } from "../services/ytdlpFallback.js";
 import { logger } from "../logger.js";
 
 /**
@@ -203,12 +203,24 @@ async function serveCachedAudio(req: Request, res: Response, videoId: string): P
     }
     status = 206;
   }
+  // Mark the file as recently used for the cache's LRU eviction.
+  await touchCachedAudio(videoId);
   res.status(status);
   res.setHeader("content-type", "audio/mp4");
   res.setHeader("accept-ranges", "bytes");
   res.setHeader("content-range", `bytes ${start}-${end}/${total}`);
   res.setHeader("content-length", String(end - start + 1));
-  await pipeline(createReadStream(filePath, { start, end }), res);
+  try {
+    await pipeline(createReadStream(filePath, { start, end }), res);
+  } catch (error) {
+    // An eviction or a client abort can remove the file mid-stream.
+    logger.debug("media.stream cached audio ended early", { videoId, error });
+    if (!res.headersSent) {
+      res.status(404).json({ error: "Audio not cached." });
+    } else {
+      res.end();
+    }
+  }
 }
 
 export function createMediaRoutes(db: Db, config: ServerConfig): Router {
