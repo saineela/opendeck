@@ -193,7 +193,11 @@ export async function verifyYouTubeSession(cookie: string): Promise<YouTubeSessi
       return { authenticated: false, accountName: null, status: response.status };
     }
     const text = await response.text();
-    const accountName = text.match(/"accountName":\{"simpleText":"([^"]+)"/)?.[1] ?? null;
+    // YouTube returns the name as either simpleText or runs[0].text.
+    const accountName =
+      text.match(/"accountName":\{"simpleText":"([^"]+)"/)?.[1] ??
+      text.match(/"accountName":\{"runs":\[\{"text":"([^"]+)"/)?.[1] ??
+      null;
     const authenticated = Boolean(accountName) || text.includes('"activeAccount"');
     return { authenticated, accountName };
   } catch (error) {
