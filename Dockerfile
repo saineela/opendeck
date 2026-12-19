@@ -56,8 +56,11 @@ ENV NODE_ENV=production \
 # packages, which are not shipped here).
 RUN apt-get update && apt-get install -y --no-install-recommends \
       wget libcairo2 libpango-1.0-0 libpangocairo-1.0-0 libjpeg62-turbo \
-      libgif7 librsvg2-2 libfontconfig1 \
+      libgif7 librsvg2-2 libfontconfig1 python3 python3-pip \
  && rm -rf /var/lib/apt/lists/*
+# yt-dlp pulls the whole file for capped tracks after the ladder fails; the
+# bgutil plugin lets it mint tokens from the provider bundled below.
+RUN pip3 install --no-cache-dir --break-system-packages yt-dlp bgutil-ytdlp-pot-provider
 
 # Production dependencies only.
 COPY package.json package-lock.json ./

@@ -1,4 +1,6 @@
 import express, { type Request, type Response, type Router } from "express";
+import { createReadStream } from "node:fs";
+import { stat as statFile } from "node:fs/promises";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { Db } from "../db.js";
@@ -10,6 +12,7 @@ import { recordPlay } from "../services/playHistory.js";
 import { resolveYouTubePlayback } from "../services/youtubePlayback.js";
 import { diagnosePot, getGvsToken, providerClientFor } from "../services/poTokenProvider.js";
 import { isInvidiousHost } from "../services/invidiousFallback.js";
+import { cachedAudioPath, LOCAL_AUDIO_PREFIX } from "../services/ytdlpFallback.js";
 import { logger } from "../logger.js";
 
 /**
@@ -165,6 +168,49 @@ function recordStreamPlay(req: Request, db: Db, url: URL): void {
 
 }
 
+function parseLocalAudioVideoId(raw: unknown): string | null {
+  if (typeof raw !== "string" || !raw.startsWith(LOCAL_AUDIO_PREFIX)) return null;
+  const videoId = raw.slice(LOCAL_AUDIO_PREFIX.length);
+  return /^[A-Za-z0-9_-]{11}$/.test(videoId) ? videoId : null;
+}
+
+/** Serves a yt-dlp cached audio file with Range support. */
+async function serveCachedAudio(req: Request, res: Response, videoId: string): Promise<void> {
+  const filePath = cachedAudioPath(videoId);
+  let total = 0;
+  try {
+    total = (await statFile(filePath)).size;
+  } catch {
+    res.status(404).json({ error: "Audio not cached." });
+    return;
+  }
+  let start = 0;
+  let end = total - 1;
+  let status = 200;
+  const range = typeof req.headers.range === "string" ? req.headers.range.trim() : "";
+  const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+  if (match) {
+    if (match[1] === "" && match[2] !== "") {
+      start = Math.max(0, total - Number(match[2]));
+    } else {
+      start = Number(match[1] || 0);
+      if (match[2] !== "") end = Math.min(total - 1, Number(match[2]));
+    }
+    if (!Number.isFinite(start) || start >= total || start > end) {
+      res.status(416).setHeader("content-range", `bytes */${total}`);
+      res.end();
+      return;
+    }
+    status = 206;
+  }
+  res.status(status);
+  res.setHeader("content-type", "audio/mp4");
+  res.setHeader("accept-ranges", "bytes");
+  res.setHeader("content-range", `bytes ${start}-${end}/${total}`);
+  res.setHeader("content-length", String(end - start + 1));
+  await pipeline(createReadStream(filePath, { start, end }), res);
+}
+
 export function createMediaRoutes(db: Db, config: ServerConfig): Router {
   const router = express.Router();
   const limiter = rateLimit({ name: "media", windowMs: 60_000, max: 300 });
@@ -228,6 +274,12 @@ export function createMediaRoutes(db: Db, config: ServerConfig): Router {
   });
 
   router.get("/stream", limiter, async (req: Request, res: Response) => {
+    const localVideoId = parseLocalAudioVideoId(req.query.url);
+    if (localVideoId) {
+      recordStreamPlay(req, db, new URL(`https://odk-local.invalid/?id=${localVideoId}`));
+      await serveCachedAudio(req, res, localVideoId);
+      return;
+    }
     const url = parseStreamUrl(req.query.url);
     if (!url) {
       res.status(400).json({ error: "Invalid media URL." });

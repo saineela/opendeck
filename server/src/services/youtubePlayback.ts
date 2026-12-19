@@ -5,6 +5,7 @@ import { buildYouTubeCookieHeaders, loadYouTubeCookies } from "./youtubeCookies.
 import { logger } from "../logger.js";
 import { attachPot, getGvsToken, providerClientFor } from "./poTokenProvider.js";
 import { resolveViaInvidious } from "./invidiousFallback.js";
+import { downloadAudioForLocalPlayback, localAudioUrl } from "./ytdlpFallback.js";
 
 /**
  * Playback URL resolution for YouTube Music.
@@ -592,6 +593,14 @@ export async function resolveYouTubePlayback(
             return {
               ok: true,
               playback: { url: mirror.url, mimeType: mirror.mimeType, itag: null, via: credential },
+            };
+          }
+          const downloaded = await downloadAudioForLocalPlayback(videoId);
+          if (downloaded) {
+            logger.info("youtube.playback via yt-dlp cache", { userId, videoId });
+            return {
+              ok: true,
+              playback: { url: localAudioUrl(videoId), mimeType: "audio/mp4", itag: null, via: credential },
             };
           }
         }
